@@ -20,9 +20,11 @@ sys.path.insert(0, str(REPO_ROOT / "preprocess"))
 
 from model import build_model  # noqa: E402
 import train as T  # noqa: E402
+import run_utils  # noqa: E402
 
 
 def main():
+    run_utils.start_run(REPO_ROOT / "logs", "smoke_test")
     has_gpu = T.configure_gpu()
     print("GPU devices:", tf.config.list_physical_devices("GPU"))
 

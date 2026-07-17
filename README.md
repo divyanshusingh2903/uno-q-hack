@@ -65,8 +65,8 @@ python train/model.py
 # 5. Quick end-to-end smoke test before committing to a full run (~1-2 min)
 python train/smoke_test.py
 
-# 6. Full training run (~46 min on CPU), logs to logs/train.log
-python train/train.py 2>&1 | tee logs/train.log
+# 6. Full training run (~46 min on CPU)
+python train/train.py
 
 # 7. Export to TFLite (float + int8 quantized) and compare accuracy
 python train/export_tflite.py
@@ -74,6 +74,55 @@ python train/export_tflite.py
 # 8. Build sanity_check/ folder (known clips + expected outputs) for on-device verification
 python train/make_sanity_check.py
 ```
+
+Every run of a preprocess/ or train/ script creates its own
+`logs/<script_name>_<random_id>/` folder (e.g. `logs/train_a3f9k2/`) and tees
+its console output into `<script_name>.log` inside it, alongside whatever
+structured output that script produces (`train_history.json`,
+`quantization_comparison.json`, etc.) -- no more manual `| tee` or
+hand-appended suffixes to avoid one run overwriting the last. Scripts that
+depend on a previous script's output (`plot_history.py` on `train.py`,
+`distill_resp_student.py` on `train_resp_teacher_yamnet.py`) automatically
+use the most recently created matching run folder.
+
+## Respiratory improvement experiments (in progress)
+
+The shared model's respiratory Score (0.4915) is barely above the "always predict
+normal" floor (~0.50) -- see RESULTS.md. An ablation (`train/ablation_resp_only.py`)
+ruled out negative transfer from the shared cardiac backbone as the cause (a
+respiratory-only model scored the same, 0.4977). Three techniques targeting the
+respiratory task directly, run in this order:
+
+```bash
+# 1. Rebuild raw 16kHz waveforms per respiratory cycle (YAMNet needs raw audio,
+#    not log-mel) -- one-time, ~1 min
+python train/extract_resp_waveforms.py
+
+# 2. Train a YAMNet-transfer-learning "teacher" (frozen AudioSet-pretrained
+#    backbone + small trainable head) -- never deployed, just supplies soft
+#    labels for distillation. First run downloads YAMNet (~15MB) from TF-Hub.
+python train/train_resp_teacher_yamnet.py
+
+# 3. Distill the teacher's soft labels into the small on-device model
+#    (same 65K-param backbone as the ablation), combined with real
+#    SpecAugment (train/spec_augment.py) in place of the previous
+#    roll/gain/noise scheme.
+python train/distill_resp_student.py
+
+# 4. Per-class decision threshold tuning on top of any trained respiratory
+#    model (tunes on a carved-out, non-augmented validation slice of train,
+#    reports the final Score on the untouched test set).
+python train/tune_resp_thresholds.py --model models/stetho_resp_distilled_best.keras
+```
+
+Note: `tune_resp_thresholds.py` was validated against the existing shared model
+(`models/stetho_model_best.keras --output_key respiratory`) and reproduced its
+documented baseline exactly (Se=0.099 Sp=0.884 Score=0.492), confirming the
+metric code is correct -- but tuning found no reliable improvement on that model
+(Score 0.492 -> 0.489), meaning the bottleneck is the underlying feature
+representation, not the decision rule. This is why steps 2-3 (transfer learning
++ distillation) are the ones expected to move the needle; re-run step 4 against
+the distilled student once trained.
 
 ## Layout
 
@@ -84,14 +133,15 @@ train/audio_augment_utils.py    # shared gain/noise augmentation primitives
 train/augment_respiratory.py    # offline audio-domain augmentation for respiratory train set
 train/augment_cardiac.py        # offline audio-domain augmentation for cardiac train set
 train/train.py                  # multi-task alternating training loop (focal loss)
-train/plot_history.py           # loss/Se/Sp/Score/accuracy curves -> logs/training_curves.png
+train/plot_history.py           # loss/Se/Sp/Score/accuracy curves -> training_curves.png in the latest train run folder
 train/export_tflite.py          # TFLite export + int8 quantization + comparison
 train/make_sanity_check.py      # builds sanity_check/ deliverable
 train/smoke_test.py             # quick shape/pipeline check before full training
+preprocess/run_utils.py         # per-run logs/<script>_<id>/ folder + stdout/stderr tee, shared by every script below
 data/processed/                 # preprocessed .npy spectrograms + metadata.csv (gitignored, regenerate via steps 1-3)
 models/                         # trained .keras and .tflite models (gitignored, regenerate via steps 6-7)
 sanity_check/                    # known-good test clips + expected model outputs
-logs/                            # training logs, metrics json, training_curves.png
+logs/                            # one <script_name>_<random_id>/ subfolder per run -- log text, metrics json, plots
 ```
 
 ## Memory note

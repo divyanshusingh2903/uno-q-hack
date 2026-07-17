@@ -21,10 +21,10 @@ sys.path.insert(0, str(REPO_ROOT / "preprocess"))
 
 from train import normalize, compute_resp_metrics, compute_cardiac_metrics  # noqa: E402
 import preprocess as pp  # noqa: E402
+import run_utils  # noqa: E402
 
 PROCESSED_DIR = REPO_ROOT / "data" / "processed"
 MODELS_DIR = REPO_ROOT / "models"
-LOGS_DIR = REPO_ROOT / "logs"
 
 RESP_CLASSES = pp.RESP_CLASSES
 CARDIAC_CLASSES = pp.CARDIAC_CLASSES
@@ -101,6 +101,7 @@ def run_tflite(tflite_bytes, X, output_name, input_is_int8):
 
 
 def main():
+    RUN_DIR = run_utils.start_run(REPO_ROOT / "logs", "export_tflite")
     model = tf.keras.models.load_model(MODELS_DIR / "stetho_model_best.keras")
 
     print("Converting to float32 TFLite...")
@@ -155,9 +156,9 @@ def main():
         flag = "FLAGGED - meaningful drop" if drop > THRESH else "OK"
         print(f"  {task}: keras {metric_name}={keras_val:.4f} -> int8={int8_val:.4f} (drop={drop:.4f}) [{flag}]")
 
-    with open(LOGS_DIR / "quantization_comparison.json", "w") as f:
+    with open(RUN_DIR / "quantization_comparison.json", "w") as f:
         json.dump(results, f, indent=2)
-    print(f"\nSaved comparison to {LOGS_DIR / 'quantization_comparison.json'}")
+    print(f"\nSaved comparison to {RUN_DIR / 'quantization_comparison.json'}")
 
 
 if __name__ == "__main__":

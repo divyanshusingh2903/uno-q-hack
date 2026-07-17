@@ -38,6 +38,7 @@ sys.path.insert(0, str(REPO_ROOT / "preprocess"))
 sys.path.insert(0, str(REPO_ROOT / "train"))
 import preprocess as pp  # noqa: E402
 from audio_augment_utils import add_noise_at_snr, apply_gain  # noqa: E402
+import run_utils  # noqa: E402
 
 PROCESSED_DIR = REPO_ROOT / "data" / "processed"
 RESP_DIR = PROCESSED_DIR / "respiratory"
@@ -95,6 +96,7 @@ def _process_row_job(job):
 
 
 def main():
+    run_utils.start_run(REPO_ROOT / "logs", "augment_respiratory")
     meta = pd.read_csv(RESP_DIR / "metadata.csv")
     train_meta = meta[meta.split == "train"].reset_index(drop=True)
     next_idx = int(meta["index"].max()) + 1

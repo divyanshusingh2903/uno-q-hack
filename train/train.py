@@ -25,12 +25,12 @@ sys.path.insert(0, str(REPO_ROOT / "preprocess"))
 
 from model import build_model, N_MELS, N_FRAMES  # noqa: E402
 import preprocess as pp  # noqa: E402
+import run_utils  # noqa: E402
 
 PROCESSED_DIR = REPO_ROOT / "data" / "processed"
 MODELS_DIR = REPO_ROOT / "models"
-LOGS_DIR = REPO_ROOT / "logs"
+LOGS_ROOT = REPO_ROOT / "logs"
 MODELS_DIR.mkdir(exist_ok=True)
-LOGS_DIR.mkdir(exist_ok=True)
 
 RESP_CLASSES = pp.RESP_CLASSES
 CARDIAC_CLASSES = pp.CARDIAC_CLASSES
@@ -206,6 +206,7 @@ def configure_gpu():
 
 
 def main():
+    RUN_DIR = run_utils.start_run(LOGS_ROOT, "train")
     has_gpu = configure_gpu()
     with open(PROCESSED_DIR / "class_weights.json") as f:
         class_weights = json.load(f)
@@ -306,7 +307,7 @@ def main():
 
     model.save(MODELS_DIR / "stetho_model_final.keras")
 
-    with open(LOGS_DIR / "train_history.json", "w") as f:
+    with open(RUN_DIR / "train_history.json", "w") as f:
         json.dump({"history": history, "best_epoch": best_epoch, "best_avg_metric": best_avg_metric}, f, indent=2)
 
     print(f"\nBest epoch: {best_epoch} (avg_metric={best_avg_metric:.4f})")

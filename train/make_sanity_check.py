@@ -22,6 +22,7 @@ sys.path.insert(0, str(REPO_ROOT / "preprocess"))
 
 from train import normalize  # noqa: E402
 import preprocess as pp  # noqa: E402
+import run_utils  # noqa: E402
 
 PROCESSED_DIR = REPO_ROOT / "data" / "processed"
 MODELS_DIR = REPO_ROOT / "models"
@@ -78,6 +79,7 @@ def run_interpreter(tflite_path, x, task, input_is_int8):
 
 
 def main():
+    run_utils.start_run(REPO_ROOT / "logs", "make_sanity_check")
     model = tf.keras.models.load_model(MODELS_DIR / "stetho_model_best.keras")
     float_tflite = MODELS_DIR / "stetho_model_float.tflite"
     int8_tflite = MODELS_DIR / "stetho_model_int8.tflite"

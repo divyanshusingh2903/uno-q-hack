@@ -16,7 +16,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-LOGS_DIR = REPO_ROOT / "logs"
+sys.path.insert(0, str(REPO_ROOT / "preprocess"))
+import run_utils  # noqa: E402
 
 EPOCH_LINE_RE = re.compile(
     r"\[epoch (\d+)/(\d+)\] resp_loss=([\d.]+) card_loss=([\d.]+) \| "
@@ -62,21 +63,26 @@ def parse_history_json(history_path):
     return rows
 
 
-def load_rows():
-    history_path = LOGS_DIR / "train_history.json"
-    log_path = LOGS_DIR / "train.log"
+def load_rows(run_dir):
+    history_path = run_dir / "train_history.json"
+    log_path = run_dir / "train.log"
     if history_path.exists():
         print(f"Using structured history: {history_path}")
         return parse_history_json(history_path)
     if log_path.exists():
         print(f"Training not finished yet -- parsing in-progress log: {log_path}")
         return parse_log(log_path)
-    print("No logs/train.log or logs/train_history.json found. Run train/train.py first.")
+    print(f"No train.log or train_history.json found in {run_dir}.")
     sys.exit(1)
 
 
 def main():
-    rows = load_rows()
+    run_dir = run_utils.find_latest_run_dir(REPO_ROOT / "logs", "train")
+    if run_dir is None:
+        print("No logs/train_*/ run folder found. Run train/train.py first.")
+        sys.exit(1)
+    print(f"Using latest train run: {run_dir}")
+    rows = load_rows(run_dir)
     if not rows:
         print("No completed epochs found yet in the log -- nothing to plot.")
         sys.exit(0)
@@ -113,7 +119,7 @@ def main():
     ax.grid(alpha=0.3)
 
     plt.tight_layout()
-    out_path = LOGS_DIR / "training_curves.png"
+    out_path = run_dir / "training_curves.png"
     plt.savefig(out_path, dpi=120)
     print(f"Saved {out_path}")
 

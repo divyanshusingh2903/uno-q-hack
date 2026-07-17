@@ -18,6 +18,8 @@ from pathlib import Path
 import librosa
 import numpy as np
 
+import run_utils
+
 # ---------------------------------------------------------------------------
 # Constants shared between training-time preprocessing and on-device inference
 # ---------------------------------------------------------------------------
@@ -111,15 +113,16 @@ def build_respiratory_dataset():
 
     # Official train/test split file: not present in this copy of the dataset
     # (checked in Task 1 - no diagnosis or split file anywhere under data/raw).
-    # Fall back to a patient-level random 60/40 split so cycles from the same
-    # patient never appear in both train and test.
+    # Fall back to a patient-level random 80/20 split (matches the cardiac
+    # split below) so cycles from the same patient never appear in both
+    # train and test.
     patients = sorted({patient_id_from_filename(f.stem) for f in wav_files})
     rng = random.Random(SEED)
     rng.shuffle(patients)
-    n_train = round(len(patients) * 0.6)
+    n_train = round(len(patients) * 0.8)
     train_patients = set(patients[:n_train])
     print(f"[ICBHI] {len(patients)} unique patients -> {len(train_patients)} train / "
-          f"{len(patients) - len(train_patients)} test (patient-level 60/40 split, no official split file found)")
+          f"{len(patients) - len(train_patients)} test (patient-level 80/20 split, no official split file found)")
 
     records = []  # metadata rows
     label_counts = {"train": {c: 0 for c in RESP_CLASSES}, "test": {c: 0 for c in RESP_CLASSES}}
@@ -300,6 +303,7 @@ def compute_class_weights(train_label_counts, classes):
 
 
 def main():
+    run_utils.start_run(REPO_ROOT / "logs", "preprocess")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     print("=" * 70)
