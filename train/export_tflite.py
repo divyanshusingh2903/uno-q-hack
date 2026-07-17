@@ -71,12 +71,19 @@ def convert_int8(model):
     return converter.convert()
 
 
+N_CLASSES_BY_TASK = {"cardiac": 2, "respiratory": 4}
+
+
 def run_tflite(tflite_bytes, X, output_name, input_is_int8):
     interpreter = tf.lite.Interpreter(model_content=tflite_bytes)
     interpreter.allocate_tensors()
     input_details = interpreter.get_input_details()[0]
     output_details = interpreter.get_output_details()
-    out_detail = next(d for d in output_details if output_name in d["name"])
+    # TFLite conversion of a dict-output Keras model drops the semantic
+    # names (outputs come back as generic "StatefulPartitionedCall_N:i"), so
+    # match by the number of classes each head produces instead.
+    n_classes = N_CLASSES_BY_TASK[output_name]
+    out_detail = next(d for d in output_details if d["shape"][-1] == n_classes)
 
     preds = []
     for i in range(X.shape[0]):

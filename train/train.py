@@ -71,29 +71,48 @@ def augment(x):
 
 
 _ARRAY_CACHE = {}
+_DATASET_CACHE = {}
 
 
 def load_task_arrays(task, split):
     """Load every preprocessed sample for (task, split) into memory once.
-    The full dataset (~2GB) comfortably fits in RAM, and doing this avoids a
+    The full dataset comfortably fits in RAM, and doing this avoids a
     per-sample Python/disk-I/O bottleneck in the training loop that otherwise
     dominates over the (tiny) model's actual compute -- e.g. it made GPU
-    training slower than CPU because the GPU sat idle waiting on np.load()."""
+    training slower than CPU because the GPU sat idle waiting on np.load().
+
+    Preallocates and fills in-place rather than building a Python list and
+    np.stack()-ing it (that needs the list AND the final array to coexist,
+    ~2x peak memory). Stored as float16 -- halves resident memory again --
+    since this is just the resting cache; make_dataset() upcasts to float32
+    per-batch right before it reaches the model, so training numerics are
+    unaffected. Both of these were needed after the cardiac train set grew
+    past ~25K augmented samples and started tripping the OOM killer on a
+    machine already low on free RAM/swap from other running apps."""
     key = (task, split)
     if key in _ARRAY_CACHE:
         return _ARRAY_CACHE[key]
     meta = pd.read_csv(PROCESSED_DIR / task / "metadata.csv")
     meta = meta[meta.split == split].reset_index(drop=True)
-    X = np.stack([
-        normalize(np.load(PROCESSED_DIR / p).astype(np.float32))
-        for p in meta.filepath
-    ]).astype(np.float32)[..., None]
+    n = len(meta)
+    X = np.empty((n, N_MELS, N_FRAMES, 1), dtype=np.float16)
+    for i, p in enumerate(meta.filepath):
+        X[i, ..., 0] = normalize(np.load(PROCESSED_DIR / p).astype(np.float32))
     y = meta.label_id.values.astype(np.int64)
     _ARRAY_CACHE[key] = (X, y)
     return X, y
 
 
 def make_dataset(task, split, batch_size=BATCH_SIZE, augment_data=False, shuffle=True):
+    # Cache the built tf.data.Dataset itself, not just the backing numpy
+    # arrays: from_tensor_slices() makes its own internal copy of X every
+    # time it's called, and evaluate() calls make_dataset() fresh every
+    # single epoch -- without this cache that was silently reallocating a
+    # full copy of the test set every epoch on top of the cached numpy array.
+    cache_key = (task, split, batch_size, augment_data, shuffle)
+    if cache_key in _DATASET_CACHE:
+        return _DATASET_CACHE[cache_key]
+
     X, y = load_task_arrays(task, split)
     n = len(y)
     # Keep the backing arrays on the host: from_tensor_slices otherwise pins
@@ -102,13 +121,37 @@ def make_dataset(task, split, batch_size=BATCH_SIZE, augment_data=False, shuffle
     # automatically when the model consumes them.
     with tf.device("/CPU:0"):
         ds = tf.data.Dataset.from_tensor_slices((X, y))
+    ds = ds.map(lambda x, yy: (tf.cast(x, tf.float32), yy), num_parallel_calls=tf.data.AUTOTUNE)
     if shuffle:
         ds = ds.shuffle(n, reshuffle_each_iteration=True)
     if augment_data:
         ds = ds.map(lambda x, yy: (augment(x), yy), num_parallel_calls=tf.data.AUTOTUNE)
     ds = ds.batch(batch_size)
     ds = ds.prefetch(tf.data.AUTOTUNE)
+    _DATASET_CACHE[cache_key] = (ds, n)
     return ds, n
+
+
+# ---------------------------------------------------------------------------
+# Loss
+# ---------------------------------------------------------------------------
+FOCAL_GAMMA = 2.0
+
+
+def sparse_focal_loss(y_true, y_pred_probs, class_weights_tensor, gamma=FOCAL_GAMMA, eps=1e-7):
+    """Focal loss (Lin et al.) with per-class alpha taken from the existing
+    class weights, on top of sparse integer labels and softmax probabilities
+    (the model's heads already end in softmax). Down-weights easy/majority
+    examples via (1-p_t)^gamma so training spends more relative gradient on
+    the hard/rare classes than plain class-weighted cross-entropy does --
+    literature-validated for this exact ICBHI imbalance problem."""
+    y_true = tf.cast(y_true, tf.int32)
+    probs = tf.clip_by_value(y_pred_probs, eps, 1.0 - eps)
+    p_t = tf.gather(probs, y_true, batch_dims=1)
+    alpha_t = tf.gather(class_weights_tensor, y_true)
+    focal_weight = alpha_t * tf.pow(1.0 - p_t, gamma)
+    loss = -focal_weight * tf.math.log(p_t)
+    return tf.reduce_mean(loss)
 
 
 # ---------------------------------------------------------------------------
@@ -179,7 +222,6 @@ def main():
     print(f"Model params: {model.count_params():,}")
 
     optimizer = tf.keras.optimizers.Adam(LEARNING_RATE)
-    loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
 
     # XLA fuses the small ops in this model into fewer kernel launches, which
     # matters a lot here: at ~81K params the model is tiny enough that
@@ -189,31 +231,50 @@ def main():
     def train_step(x, y, head, weights_tensor):
         with tf.GradientTape() as tape:
             outputs = model(x, training=True)
-            logits = outputs[head]
-            sample_w = tf.gather(weights_tensor, y)
-            loss = loss_fn(y, logits, sample_weight=sample_w)
+            probs = outputs[head]
+            loss = sparse_focal_loss(y, probs, weights_tensor)
         grads = tape.gradient(loss, model.trainable_variables)
         optimizer.apply_gradients(zip(grads, model.trainable_variables))
         return loss
 
-    steps_per_epoch = max(n_resp_train, n_card_train) // BATCH_SIZE
-    print(f"Steps per epoch: {steps_per_epoch}")
+    # One epoch = one full pass over EACH dataset, not one full pass over the
+    # larger one with the smaller one repeated to match. Pairing resp/card
+    # 1:1 per step (the old approach) meant respiratory -- with ~4x fewer
+    # samples than cardiac -- got replayed ~4x per epoch while cardiac saw
+    # each sample once; that's a plausible cause of the respiratory head's
+    # loss-goes-down-but-test-Score-stays-flat overfitting signature seen in
+    # the first training run. Instead, interleave steps proportionally
+    # (Bresenham-style) so each dataset is traversed exactly once per epoch.
+    resp_steps = max(n_resp_train // BATCH_SIZE, 1)
+    card_steps = max(n_card_train // BATCH_SIZE, 1)
+    total_steps = max(resp_steps, card_steps)
+    print(f"Steps per epoch: {total_steps} (respiratory {resp_steps}, cardiac {card_steps}, interleaved proportionally)")
 
     history = []
     best_avg_metric = -1.0
     best_epoch = -1
+
+    resp_interval = resp_steps / total_steps
+    card_interval = card_steps / total_steps
 
     for epoch in range(1, EPOCHS + 1):
         t0 = time.time()
         resp_iter = iter(resp_train_ds.repeat())
         card_iter = iter(card_train_ds.repeat())
         resp_losses, card_losses = [], []
+        resp_acc, card_acc = 0.0, 0.0
 
-        for step in range(steps_per_epoch):
-            xb, yb = next(resp_iter)
-            resp_losses.append(float(train_step(xb, yb, "respiratory", resp_w)))
-            xb, yb = next(card_iter)
-            card_losses.append(float(train_step(xb, yb, "cardiac", card_w)))
+        for step in range(total_steps):
+            resp_acc += resp_interval
+            card_acc += card_interval
+            if resp_acc >= 1.0:
+                xb, yb = next(resp_iter)
+                resp_losses.append(float(train_step(xb, yb, "respiratory", resp_w)))
+                resp_acc -= 1.0
+            if card_acc >= 1.0:
+                xb, yb = next(card_iter)
+                card_losses.append(float(train_step(xb, yb, "cardiac", card_w)))
+                card_acc -= 1.0
 
         resp_metrics, _ = evaluate(model, "respiratory", "test")
         card_metrics, _ = evaluate(model, "cardiac", "test")

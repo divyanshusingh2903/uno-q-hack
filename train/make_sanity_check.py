@@ -53,12 +53,18 @@ def reconstruct_waveform(task, row):
         return windows[int(row.window_index)]
 
 
+N_CLASSES_BY_TASK = {"cardiac": 2, "respiratory": 4}
+
+
 def run_interpreter(tflite_path, x, task, input_is_int8):
     interpreter = tf.lite.Interpreter(model_path=str(tflite_path))
     interpreter.allocate_tensors()
     input_details = interpreter.get_input_details()[0]
     output_details = interpreter.get_output_details()
-    out_detail = next(d for d in output_details if task in d["name"])
+    # Dict-output Keras models lose their output names on TFLite conversion
+    # (generic "StatefulPartitionedCall_N:i" names) -- match by class count.
+    n_classes = N_CLASSES_BY_TASK[task]
+    out_detail = next(d for d in output_details if d["shape"][-1] == n_classes)
 
     xi = x.copy()
     if input_is_int8:

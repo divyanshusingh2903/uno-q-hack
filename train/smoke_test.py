@@ -34,7 +34,6 @@ def main():
     print(f"Model params: {model.count_params():,}")
 
     optimizer = tf.keras.optimizers.Adam(1e-3)
-    loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
     resp_w = tf.constant([1.0, 1.0, 1.0, 1.0], dtype=tf.float32)
     card_w = tf.constant([1.0, 1.0], dtype=tf.float32)
 
@@ -42,9 +41,8 @@ def main():
     def train_step(x, y, head, weights_tensor):
         with tf.GradientTape() as tape:
             outputs = model(x, training=True)
-            logits = outputs[head]
-            sample_w = tf.gather(weights_tensor, y)
-            loss = loss_fn(y, logits, sample_weight=sample_w)
+            probs = outputs[head]
+            loss = T.sparse_focal_loss(y, probs, weights_tensor)
         grads = tape.gradient(loss, model.trainable_variables)
         optimizer.apply_gradients(zip(grads, model.trainable_variables))
         return loss

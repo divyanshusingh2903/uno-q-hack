@@ -21,3 +21,5 @@ logs/*.log
 # OS / editor cruft
 .DS_Store
 *.swp
+sanity_check/
+sanity_check_run*/
