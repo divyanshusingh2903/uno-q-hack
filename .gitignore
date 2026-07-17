@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+*.egg-info/
+
+# Raw datasets (large, downloaded separately - see build instructions)
+data/raw/
+
+# Preprocessed arrays (regenerate via preprocess/preprocess.py, large - thousands of .npy files)
+data/processed/
+
+# Trained models (large binaries - regenerate via train/train.py + train/export_tflite.py)
+models/*.keras
+models/*.tflite
+
+# Logs
+logs/*.log
+
+# OS / editor cruft
+.DS_Store
+*.swp
