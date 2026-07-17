@@ -11,10 +11,12 @@ Shared MobileNet-style depthwise-separable backbone (~81K params) with two class
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install tensorflow numpy scipy librosa soundfile pandas scikit-learn tqdm
+pip install -r requirements.txt
 ```
 
 Raw data expected at `data/raw/ICBHI_final_database` and `data/raw/physionet.org` (see build instructions for dataset details).
+
+`requirements.txt` installs plain CPU `tensorflow` (see "Why CPU, not GPU" below for why that's the recommended path for this model). If you want to experiment with GPU anyway, additionally run `pip install "tensorflow[and-cuda]"` to pull in the CUDA/cuDNN libs.
 
 ## Why CPU, not GPU
 
