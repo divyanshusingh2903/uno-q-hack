@@ -53,6 +53,7 @@ DB_FLOOR = 80.0
 FOCAL_GAMMA = 2.0
 KD_ALPHA = 0.5       # weight on hard-label loss; (1 - KD_ALPHA) on distillation loss
 KD_TEMPERATURE = 3.0
+MIN_SE_SP_FLOOR = 0.05  # see train_resp_teacher_yamnet.py's comment on this constant
 
 
 def normalize(x):
@@ -203,6 +204,7 @@ def main():
         return loss, hard_loss, kd_loss
 
     best_score, best_epoch = -1.0, -1
+    best_qualifying_score, best_qualifying_epoch = -1.0, -1
     history = []
     for epoch in range(1, EPOCHS + 1):
         t0 = time.time()
@@ -224,14 +226,34 @@ def main():
               f"Score={metrics['score']:.3f} | ({elapsed:.1f}s)")
         history.append({"epoch": epoch, "loss": float(np.mean(losses)), "metrics": metrics})
 
+        # See train_resp_teacher_yamnet.py's MIN_SE_SP_FLOOR comment: raw Score
+        # alone can't distinguish "genuinely discriminating" from "defaulted to
+        # the majority class", so track a floor-qualifying best separately and
+        # save that checkpoint instead of whatever maximizes raw Score.
         if metrics["score"] > best_score:
             best_score = metrics["score"]
             best_epoch = epoch
+        qualifies = metrics["sensitivity"] >= MIN_SE_SP_FLOOR and metrics["specificity"] >= MIN_SE_SP_FLOOR
+        if qualifies and metrics["score"] > best_qualifying_score:
+            best_qualifying_score = metrics["score"]
+            best_qualifying_epoch = epoch
             model.save(MODELS_DIR / "stetho_resp_distilled_best.keras")
 
-    print(f"\nBest epoch: {best_epoch} (Score={best_score:.4f}) vs from-scratch baseline Score=0.4915")
+    if best_qualifying_epoch == -1:
+        print(f"\nWARNING: no epoch cleared the Se>={MIN_SE_SP_FLOOR}/Sp>={MIN_SE_SP_FLOOR} floor -- "
+              f"every checkpoint degenerated to (near-)always-one-class. Treat this run as FAILED. "
+              f"Saving the final epoch's weights anyway so the pipeline doesn't crash.")
+        model.save(MODELS_DIR / "stetho_resp_distilled_best.keras")
+        print(f"\nBest epoch (raw Score): {best_epoch} (Score={best_score:.4f})")
+        print(f"Saved checkpoint: final epoch ({EPOCHS}), NOT epoch {best_epoch}.")
+    else:
+        print(f"\nBest epoch (raw Score): {best_epoch} (Score={best_score:.4f})")
+        print(f"Best qualifying epoch (Se & Sp both >= {MIN_SE_SP_FLOOR}, this is what got saved): "
+              f"{best_qualifying_epoch} (Score={best_qualifying_score:.4f}) vs from-scratch baseline Score=0.4915")
+
     with open(RUN_DIR / "distill_resp_student_history.json", "w") as f:
-        json.dump({"history": history, "best_epoch": best_epoch, "best_score": best_score}, f, indent=2)
+        json.dump({"history": history, "best_epoch": best_epoch,
+                    "best_qualifying_epoch": best_qualifying_epoch, "best_score": best_score}, f, indent=2)
 
 
 if __name__ == "__main__":

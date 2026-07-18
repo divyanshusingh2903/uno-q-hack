@@ -17,6 +17,7 @@ from pathlib import Path
 
 import librosa
 import numpy as np
+from scipy.signal import butter, sosfiltfilt
 
 import run_utils
 
@@ -41,6 +42,16 @@ CARDIAC_CLASSES = ["normal", "abnormal"]
 
 SEED = 42
 
+# HF_Lung_V1 (see preprocess_hf_lung.py) was recorded at 4kHz -- upsampled to
+# 16kHz for pipeline compatibility, but that's pure interpolation, not real
+# bandwidth. Left alone, ICBHI's genuine content above ~2kHz becomes a
+# trivial "which dataset is this" shortcut for anything trained on the
+# pooled data. HF_LUNG_BANDLIMIT_HZ band-limits ICBHI's TRAIN cycles only
+# (never test, so the reported Score stays evaluated on real, unmodified
+# ICBHI audio) to remove that shortcut. Used by build_respiratory_dataset()
+# below and by augment_respiratory.py's augment_once().
+HF_LUNG_BANDLIMIT_HZ = 2000
+
 
 # ---------------------------------------------------------------------------
 # Core audio -> log-mel pipeline (must match on-device implementation exactly)
@@ -60,6 +71,15 @@ def pad_or_crop(y, n_samples=N_SAMPLES):
         start = (len(y) - n_samples) // 2
         return y[start:start + n_samples]
     return y
+
+
+def low_pass_filter(y, sr=SR, cutoff_hz=HF_LUNG_BANDLIMIT_HZ, order=6):
+    """Zero-phase Butterworth low-pass (sosfiltfilt avoids the phase
+    distortion a plain causal filter would introduce). Used to band-limit
+    ICBHI train audio to match HF_Lung_V1's native ~2kHz bandwidth -- see
+    HF_LUNG_BANDLIMIT_HZ above for why."""
+    sos = butter(order, cutoff_hz, btype="low", fs=sr, output="sos")
+    return sosfiltfilt(sos, y).astype(np.float32)
 
 
 def wav_to_logmel(y, sr=SR):
@@ -107,7 +127,7 @@ def patient_id_from_filename(fname):
     return fname.split("_")[0]
 
 
-def build_respiratory_dataset():
+def build_respiratory_dataset(band_limit_train=False):
     wav_files = sorted(ICBHI_DIR.glob("*.wav"))
     print(f"[ICBHI] found {len(wav_files)} wav files")
 
@@ -149,6 +169,8 @@ def build_respiratory_dataset():
             y_cycle = y_full[s_samp:e_samp]
             if len(y_cycle) == 0:
                 continue
+            if band_limit_train and split == "train":
+                y_cycle = low_pass_filter(y_cycle)
             logmel = preprocess_clip(y_cycle)
             label = cycle_label(crackle, wheeze)
 
@@ -303,13 +325,22 @@ def compute_class_weights(train_label_counts, classes):
 
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--band_limit_train", action="store_true",
+                         help="low-pass ICBHI TRAIN cycles to HF_LUNG_BANDLIMIT_HZ (test untouched) "
+                              "-- use when combining with HF_Lung_V1 via preprocess_hf_lung.py")
+    args = parser.parse_args()
+
     run_utils.start_run(REPO_ROOT / "logs", "preprocess")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     print("=" * 70)
     print("Building respiratory (ICBHI 2017) dataset")
+    if args.band_limit_train:
+        print(f"(TRAIN cycles band-limited to {HF_LUNG_BANDLIMIT_HZ}Hz to match HF_Lung_V1)")
     print("=" * 70)
-    _, resp_counts = build_respiratory_dataset()
+    _, resp_counts = build_respiratory_dataset(band_limit_train=args.band_limit_train)
 
     print()
     print("=" * 70)

@@ -85,54 +85,100 @@ depend on a previous script's output (`plot_history.py` on `train.py`,
 `distill_resp_student.py` on `train_resp_teacher_yamnet.py`) automatically
 use the most recently created matching run folder.
 
-## Respiratory improvement experiments (in progress)
+## Two-model deployment: respiratory and cardiac are now trained separately
 
-The shared model's respiratory Score (0.4915) is barely above the "always predict
-normal" floor (~0.50) -- see RESULTS.md. An ablation (`train/ablation_resp_only.py`)
-ruled out negative transfer from the shared cardiac backbone as the cause (a
-respiratory-only model scored the same, 0.4977). Three techniques targeting the
-respiratory task directly, run in this order:
+The shared multi-task model's respiratory Score (0.4915, RESULTS.md) was barely
+above the "always predict normal" floor (~0.50). An ablation
+(`train/ablation_resp_only.py`) ruled out negative transfer from the shared
+cardiac backbone as the cause (a respiratory-only model scored the same,
+0.4977) -- the bottleneck was the respiratory task/recipe itself, not the
+shared architecture. Since cardiac's shared-model result was already
+near-SOTA (~0.87, matching the official 2016 challenge winner) and doesn't
+need touching, and respiratory needed a fundamentally different recipe
+anyway, the two heads are now trained as two independent models with no
+shared backbone:
 
 ```bash
-# 1. Rebuild raw 16kHz waveforms per respiratory cycle (YAMNet needs raw audio,
-#    not log-mel) -- one-time, ~1 min
+# Cardiac: standalone script, same recipe as train.py's cardiac path
+# (unchanged hyperparameters/augmentation -- this is a refactor, not a
+# retrain-with-different-settings), just without the respiratory
+# entanglement. ~25-30 min.
+python train/train_cardiac_only.py
+
+# Respiratory pipeline:
+# 0. (One-time) Clone HF_Lung_V1 (CC BY 4.0, 9,765 recordings from 279
+#    patients -- larger than ICBHI's own 6,898 cycles/126 patients) into
+#    data/raw/HF_Lung_V1/, then fold it into the respiratory train split
+#    as real (non-synthetic) extra data. HF_Lung_V1 has no ICBHI-style
+#    cycle annotations, so preprocess_hf_lung.py derives pseudo-cycles from
+#    consecutive inhalation events -- see its docstring for the exact
+#    labeling logic and the 4kHz-vs-16kHz sample-rate caveat it does NOT
+#    solve. Both of HF_Lung_V1's own train/test folders go into OUR train
+#    split only, so the ICBHI-derived test set stays the sole eval truth.
+git clone https://gitlab.com/techsupportHF/HF_Lung_V1.git /tmp/HF_Lung_V1
+# extract train.7z.001-010 and test.7z.001-003 (7z multi-volume archives --
+# `pip install py7zr` if you don't have a 7z CLI, see git history for the
+# exact multivolumefile+py7zr extraction snippet used here) into
+# data/raw/HF_Lung_V1/{train,test}/
+python preprocess/preprocess_hf_lung.py
+
+# 1. Rebuild raw 16kHz waveforms per respiratory cycle (YAMNet needs raw
+#    audio, not log-mel; also upsamples HF_Lung_V1's native 4kHz)
 python train/extract_resp_waveforms.py
 
-# 2. Train a YAMNet-transfer-learning "teacher" (frozen AudioSet-pretrained
-#    backbone + small trainable head) -- never deployed, just supplies soft
-#    labels for distillation. First run downloads YAMNet (~15MB) from TF-Hub.
+# 2. Train a YAMNet-transfer-learning "teacher": frozen AudioSet-pretrained
+#    backbone (1024-d mean-pooled embedding + max-pooled raw 521-way
+#    AudioSet class scores -- AudioSet has literal "Wheeze"/"Crackle"
+#    output classes) feeding a small trainable head. Never deployed, just
+#    supplies soft labels for distillation. First run downloads YAMNet
+#    (~15MB) from TF-Hub.
 python train/train_resp_teacher_yamnet.py
 
 # 3. Distill the teacher's soft labels into the small on-device model
 #    (same 65K-param backbone as the ablation), combined with real
-#    SpecAugment (train/spec_augment.py) in place of the previous
-#    roll/gain/noise scheme.
+#    SpecAugment (train/spec_augment.py). This is the model that's
+#    actually deployed for respiratory.
 python train/distill_resp_student.py
 
-# 4. Per-class decision threshold tuning on top of any trained respiratory
-#    model (tunes on a carved-out, non-augmented validation slice of train,
-#    reports the final Score on the untouched test set).
+# 4. Optional: per-class decision threshold tuning on top of a trained
+#    respiratory model. In practice this has twice now found weights that
+#    look good on its validation carve-out but don't generalize to test --
+#    always check the "Delta vs plain argmax on test" line before trusting
+#    the tuned weights over the plain model.
 python train/tune_resp_thresholds.py --model models/stetho_resp_distilled_best.keras
 ```
 
-Note: `tune_resp_thresholds.py` was validated against the existing shared model
-(`models/stetho_model_best.keras --output_key respiratory`) and reproduced its
-documented baseline exactly (Se=0.099 Sp=0.884 Score=0.492), confirming the
-metric code is correct -- but tuning found no reliable improvement on that model
-(Score 0.492 -> 0.489), meaning the bottleneck is the underlying feature
-representation, not the decision rule. This is why steps 2-3 (transfer learning
-+ distillation) are the ones expected to move the needle; re-run step 4 against
-the distilled student once trained.
+Current best respiratory result: Score 0.4915 -> **0.522** (Se 0.099 -> 0.268,
+Sp 0.884 -> 0.776) via steps 1-3, using the distilled model's plain argmax
+output (not threshold-tuned). Still well below published ICBHI SOTA (~0.65-0.73)
+-- next candidate improvement is a two-stage hierarchical classifier
+(normal-vs-abnormal gate, then a second small classifier among abnormal
+cycles only), which is what current SOTA methods do differently and hasn't
+been tried here yet.
+
+**Deployment note:** `models/stetho_cardiac_only_best.keras` (cardiac) and
+`models/stetho_resp_distilled_best.keras` (respiratory) are two separate
+models now -- there is no single unified checkpoint. `train.py`'s original
+shared multi-task model is kept for reference/comparison but is no longer
+the one to deploy.
 
 ## Layout
 
 ```
 preprocess/preprocess.py       # shared preprocessing (also reusable on-device)
+preprocess/preprocess_hf_lung.py  # folds HF_Lung_V1 into the respiratory train split (real extra data)
 train/model.py                  # two-head model architecture
 train/audio_augment_utils.py    # shared gain/noise augmentation primitives
 train/augment_respiratory.py    # offline audio-domain augmentation for respiratory train set
 train/augment_cardiac.py        # offline audio-domain augmentation for cardiac train set
-train/train.py                  # multi-task alternating training loop (focal loss)
+train/train.py                  # original shared multi-task loop (focal loss) -- reference only, no longer deployed
+train/train_cardiac_only.py     # standalone cardiac training -- same recipe as train.py's cardiac path, no shared backbone
+train/extract_resp_waveforms.py # rebuilds raw 16kHz waveforms per respiratory cycle for YAMNet
+train/train_resp_teacher_yamnet.py  # YAMNet-transfer-learning teacher (never deployed, supplies soft labels)
+train/distill_resp_student.py   # distills the teacher into the deployed 65K-param respiratory model
+train/spec_augment.py           # frequency/time masking used by distill_resp_student.py
+train/tune_resp_thresholds.py   # optional per-class decision threshold search
+train/ablation_resp_only.py     # the ablation that ruled out shared-backbone negative transfer
 train/plot_history.py           # loss/Se/Sp/Score/accuracy curves -> training_curves.png in the latest train run folder
 train/export_tflite.py          # TFLite export + int8 quantization + comparison
 train/make_sanity_check.py      # builds sanity_check/ deliverable
@@ -149,3 +195,5 @@ logs/                            # one <script_name>_<random_id>/ subfolder per 
 `train.py` caches the full train+test spectrogram arrays for both tasks in RAM for training speed (avoids a per-sample disk-read bottleneck). With the fully augmented datasets (~33K samples total) this is a few GB resident — comfortable on a machine with free headroom, but if you're low on RAM/swap from other running apps, `train/smoke_test.py` and `train/train.py` can get OOM-killed (exit code 137, no Python traceback). Free up memory (close other apps) before running, or check `free -h` if a run silently dies.
 
 See [RESULTS.md](RESULTS.md) for dataset counts, final metrics, and quantization impact once training completes.
+
+See [EXPERIMENTS.md](EXPERIMENTS.md) for the full log of respiratory improvement experiments (YAMNet distillation, hierarchical classifier, HF_Lung_V1 dataset merge, etc.) run after RESULTS.md's baseline, including what worked, what didn't, and why.

@@ -9,9 +9,19 @@ general-purpose audio features that a from-scratch 65K-param CNN can't
 discover from ~7.7K respiratory cycles alone.
 
 This script:
-  1. Computes (and caches) YAMNet embeddings for every respiratory cycle
-     (requires train/extract_resp_waveforms.py to have been run first).
-  2. Trains a small dense head on top of the frozen embeddings.
+  1. Computes (and caches) YAMNet features for every respiratory cycle
+     (requires train/extract_resp_waveforms.py to have been run first):
+     the 1024-d mean-pooled embedding, PLUS the max-over-frames of
+     YAMNet's raw 521-way AudioSet class scores. AudioSet includes
+     "Wheeze" (class 37) and "Crackle" (class 293) as literal output
+     classes -- YAMNet was trained to detect exactly the two hardest,
+     rarest classes in this problem directly, and mean-pooling only the
+     generic embedding across a whole ~4s breath cycle was diluting a
+     brief crackle/wheeze event into the average. Max-pooling the raw
+     class scores instead asks "did this class fire at ANY point in the
+     cycle", which is a much more direct signal for a short transient
+     event.
+  2. Trains a small dense head on top of the frozen features.
   3. Reports Se/Sp/Score on the test set, for direct comparison against
      the from-scratch baseline (Score=0.4915, see RESULTS.md).
   4. Saves the teacher's softmax probabilities on the TRAIN split to disk
@@ -46,19 +56,29 @@ MODELS_DIR.mkdir(exist_ok=True)
 
 RESP_CLASSES = pp.RESP_CLASSES
 YAMNET_URL = "https://tfhub.dev/google/yamnet/1"
-EMBED_DIM = 1024
+N_AUDIOSET_CLASSES = 521
+EMBED_DIM = 1024 + N_AUDIOSET_CLASSES  # mean-pooled embedding + max-pooled raw class scores
 
 BATCH_SIZE = 32
 EPOCHS = 30
-LEARNING_RATE = 1e-3
+LEARNING_RATE = 3e-4
+LR_DECAY_STEPS = 10  # halve LR every this many epochs -- the flat 1e-3 LR caused the
+                      # first attempt to oscillate between two degenerate all-one-class
+                      # solutions instead of converging (see RESULTS.md-style epoch traces)
 FOCAL_GAMMA = 2.0
+# Require both Se and Sp above this floor before accepting a checkpoint as "best" --
+# without this, argmax(Score) picks the trivial "always predict normal" solution
+# (Se=0, Sp=1, Score=0.50) over a checkpoint that's actually trying to discriminate,
+# because Score alone can't tell the difference between "confidently correct" and
+# "confidently defaulting to the majority class".
+MIN_SE_SP_FLOOR = 0.05
 
 
 # ---------------------------------------------------------------------------
-# YAMNet embeddings (frozen, cached to disk -- computed once, reused forever)
+# YAMNet features (frozen, cached to disk -- computed once, reused forever)
 # ---------------------------------------------------------------------------
 def compute_or_load_embeddings(yamnet, split, limit=None):
-    cache_path = PROCESSED_DIR / f"respiratory_yamnet_emb_{split}.npy"
+    cache_path = PROCESSED_DIR / f"respiratory_yamnet_feat_{split}.npy"
     labels_path = PROCESSED_DIR / f"respiratory_yamnet_labels_{split}.npy"
     idx_path = PROCESSED_DIR / f"respiratory_yamnet_idx_{split}.npy"
     if cache_path.exists() and labels_path.exists():
@@ -70,32 +90,34 @@ def compute_or_load_embeddings(yamnet, split, limit=None):
         meta = meta.iloc[:limit].reset_index(drop=True)
 
     n = len(meta)
-    embeddings = np.empty((n, EMBED_DIM), dtype=np.float32)
+    features = np.empty((n, EMBED_DIM), dtype=np.float32)
     labels = np.empty(n, dtype=np.int64)
     indices = np.empty(n, dtype=np.int64)
 
     t0 = time.time()
     for i, row in meta.iterrows():
         wav = np.load(WAV_DIR / row.split / f"{row['index']:06d}.npy")
-        _, frame_embeddings, _ = yamnet(wav)
-        embeddings[i] = tf.reduce_mean(frame_embeddings, axis=0).numpy()
+        frame_scores, frame_embeddings, _ = yamnet(wav)
+        mean_embedding = tf.reduce_mean(frame_embeddings, axis=0).numpy()
+        max_scores = tf.reduce_max(frame_scores, axis=0).numpy()
+        features[i] = np.concatenate([mean_embedding, max_scores])
         labels[i] = row.label_id
         indices[i] = row["index"]
         if i % 500 == 0:
-            print(f"  [{split}] {i}/{n} embeddings ({time.time() - t0:.1f}s elapsed)")
+            print(f"  [{split}] {i}/{n} features ({time.time() - t0:.1f}s elapsed)")
 
-    np.save(cache_path, embeddings)
+    np.save(cache_path, features)
     np.save(labels_path, labels)
     np.save(idx_path, indices)
-    print(f"[{split}] cached {n} embeddings -> {cache_path}")
-    return embeddings, labels, indices
+    print(f"[{split}] cached {n} features -> {cache_path}")
+    return features, labels, indices
 
 
 # ---------------------------------------------------------------------------
 # Classifier head on frozen embeddings
 # ---------------------------------------------------------------------------
 def build_head():
-    inputs = layers.Input(shape=(EMBED_DIM,), name="yamnet_embedding")
+    inputs = layers.Input(shape=(EMBED_DIM,), name="yamnet_features")
     x = layers.Dense(256, activation="relu")(inputs)
     x = layers.Dropout(0.4)(x)
     x = layers.Dense(64, activation="relu")(x)
@@ -143,8 +165,11 @@ def main(limit=None):
     resp_w = tf.constant([class_weights["respiratory"][c] for c in RESP_CLASSES], dtype=tf.float32)
 
     head = build_head()
-    print(f"Teacher head params: {head.count_params():,} (on top of frozen {EMBED_DIM}-d YAMNet embeddings)")
-    optimizer = tf.keras.optimizers.Adam(LEARNING_RATE)
+    print(f"Teacher head params: {head.count_params():,} (on top of frozen {EMBED_DIM}-d YAMNet features)")
+    steps_per_epoch = max(len(y_train) // BATCH_SIZE, 1)
+    lr_schedule = tf.keras.optimizers.schedules.ExponentialDecay(
+        LEARNING_RATE, decay_steps=steps_per_epoch * LR_DECAY_STEPS, decay_rate=0.5, staircase=True)
+    optimizer = tf.keras.optimizers.Adam(lr_schedule)
 
     train_ds = tf.data.Dataset.from_tensor_slices((X_train, y_train)) \
         .shuffle(len(y_train), reshuffle_each_iteration=True).batch(BATCH_SIZE).prefetch(tf.data.AUTOTUNE)
@@ -160,6 +185,7 @@ def main(limit=None):
         return loss
 
     best_score, best_epoch = -1.0, -1
+    best_qualifying_score, best_qualifying_epoch = -1.0, -1
     history = []
     for epoch in range(1, EPOCHS + 1):
         t0 = time.time()
@@ -177,12 +203,35 @@ def main(limit=None):
               f"Score={metrics['score']:.3f} | ({elapsed:.1f}s)")
         history.append({"epoch": epoch, "loss": float(np.mean(losses)), "metrics": metrics})
 
+        # Track the best-by-raw-Score checkpoint (for reference/debugging)
+        # AND separately the best checkpoint that clears the Se/Sp floor --
+        # a degenerate "always predict normal" epoch can score higher than
+        # a genuinely-discriminating one, so raw Score alone is not a safe
+        # selection criterion (see distill_resp_student.py's docstring for
+        # the run where this picked epoch 1's trivial classifier as "best").
         if metrics["score"] > best_score:
             best_score = metrics["score"]
             best_epoch = epoch
+        qualifies = metrics["sensitivity"] >= MIN_SE_SP_FLOOR and metrics["specificity"] >= MIN_SE_SP_FLOOR
+        if qualifies and metrics["score"] > best_qualifying_score:
+            best_qualifying_score = metrics["score"]
+            best_qualifying_epoch = epoch
             head.save(MODELS_DIR / "resp_yamnet_teacher_best.keras")
 
-    print(f"\nBest epoch: {best_epoch} (Score={best_score:.4f}) vs from-scratch baseline Score=0.4915")
+    if best_qualifying_epoch == -1:
+        print(f"\nWARNING: no epoch cleared the Se>={MIN_SE_SP_FLOOR}/Sp>={MIN_SE_SP_FLOOR} floor -- "
+              f"every checkpoint degenerated to (near-)always-one-class. Treat this run as FAILED, "
+              f"not just weak. Saving the final epoch's weights anyway (so the pipeline doesn't "
+              f"crash), but do not distill from this -- see the epoch trace above and the module "
+              f"docstring for what to try next.")
+        head.save(MODELS_DIR / "resp_yamnet_teacher_best.keras")
+        print(f"\nBest epoch (raw Score): {best_epoch} (Score={best_score:.4f})")
+        print(f"Saved checkpoint: final epoch ({EPOCHS}), NOT epoch {best_epoch} -- weights from a "
+              f"single non-qualifying epoch aren't recoverable after the fact.")
+    else:
+        print(f"\nBest epoch (raw Score): {best_epoch} (Score={best_score:.4f})")
+        print(f"Best qualifying epoch (Se & Sp both >= {MIN_SE_SP_FLOOR}, this is what got saved): "
+              f"{best_qualifying_epoch} (Score={best_qualifying_score:.4f}) vs from-scratch baseline Score=0.4915")
 
     # Soft labels for distillation: reload best checkpoint, predict on train split
     best_head = tf.keras.models.load_model(MODELS_DIR / "resp_yamnet_teacher_best.keras")

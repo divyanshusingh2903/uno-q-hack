@@ -50,6 +50,13 @@ COPIES_BY_CLASS = {"normal": 0, "crackle": 1, "wheeze": 3, "both": 6}
 N_WORKERS = 14
 GAIN_DB_RANGE = (-6.0, 6.0)
 
+# Set via --band_limit_train; module-level so worker processes (forked by
+# ProcessPoolExecutor) inherit it. See preprocess.py's HF_LUNG_BANDLIMIT_HZ
+# comment for why -- must match preprocess.py's own --band_limit_train flag
+# or the train set ends up with a mix of filtered/unfiltered ICBHI audio,
+# reintroducing the exact shortcut this is meant to remove.
+BAND_LIMIT_TRAIN = False
+
 
 def augment_once(y, sr, rng):
     n_steps = rng.uniform(-2, 2)
@@ -58,6 +65,8 @@ def augment_once(y, sr, rng):
     y_aug = librosa.effects.time_stretch(y_aug, rate=rate)
     y_aug = apply_gain(y_aug, GAIN_DB_RANGE, rng)
     y_aug = add_noise_at_snr(y_aug, snr_db=10.0, rng=rng)
+    if BAND_LIMIT_TRAIN:
+        y_aug = pp.low_pass_filter(y_aug, sr=sr)
     return pp.pad_or_crop(y_aug, pp.N_SAMPLES)
 
 
@@ -96,10 +105,31 @@ def _process_row_job(job):
 
 
 def main():
+    import argparse
+    global BAND_LIMIT_TRAIN
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--band_limit_train", action="store_true",
+                         help="must match preprocess.py's --band_limit_train flag -- see its help text")
+    args = parser.parse_args()
+    BAND_LIMIT_TRAIN = args.band_limit_train
+
     run_utils.start_run(REPO_ROOT / "logs", "augment_respiratory")
+    if BAND_LIMIT_TRAIN:
+        print(f"Band-limiting augmented copies to {pp.HF_LUNG_BANDLIMIT_HZ}Hz to match HF_Lung_V1")
     meta = pd.read_csv(RESP_DIR / "metadata.csv")
     train_meta = meta[meta.split == "train"].reset_index(drop=True)
     next_idx = int(meta["index"].max()) + 1
+
+    # ICBHI-only: this augmentation reloads raw audio from pp.ICBHI_DIR via
+    # source_file, which only resolves for ICBHI2017 rows. Other datasets
+    # (e.g. HF_Lung_V1, added by preprocess_hf_lung.py) keep their own raw
+    # audio elsewhere and are skipped here -- they add real diversity on
+    # their own, so they don't need synthetic augmentation on top.
+    non_icbhi = train_meta[train_meta.dataset != "ICBHI2017"]
+    if len(non_icbhi) > 0:
+        print(f"Skipping {len(non_icbhi)} non-ICBHI train rows ({non_icbhi.dataset.unique().tolist()}) "
+              f"-- augmentation only applies to ICBHI2017.")
+    train_meta = train_meta[train_meta.dataset == "ICBHI2017"].reset_index(drop=True)
 
     print(f"Original respiratory train label counts:\n{train_meta.groupby('label').size()}")
 

@@ -15,8 +15,13 @@ data/processed/
 models/*.keras
 models/*.tflite
 
-# Logs
-logs/*.log
+# Logs -- every preprocess/train script run gets its own logs/<script>_<id>/
+# folder (see preprocess/run_utils.py); these are regeneratable run
+# artifacts (console output, history json, cached soft-label arrays that
+# can be multi-MB), not something to version -- same treatment as
+# data/processed/ and models/*.keras below. EXPERIMENTS.md is the curated,
+# hand-written summary of what these runs found; that's what's tracked.
+logs/
 
 # OS / editor cruft
 .DS_Store
